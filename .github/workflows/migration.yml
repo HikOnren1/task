@@ -7,7 +7,7 @@ on:
 
 env:
   COMPOSE_FILE: docker-compose.prod.yml
-  FLAG_FILE: .mattermost_migration_completed
+  FLAG_FILE: C:\Users\deadp\.mattermost_migration_completed
 
 jobs:
   migrate-and-deploy:
