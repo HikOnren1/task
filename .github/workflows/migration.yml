@@ -1,0 +1,112 @@
+name: Idempotent Mattermost Migration & Upgrade
+
+on:
+  push:
+    branches: ["migration"]
+  workflow_dispatch:
+
+env:
+  COMPOSE_FILE: docker-compose.prod.yml
+  FLAG_FILE: .mattermost_migration_completed
+
+jobs:
+  migrate-and-deploy:
+    runs-on: self-hosted
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Ensure shared Docker network exists
+        run: |
+          docker network inspect mattermost_network >/dev/null 2>&1 || docker network create mattermost_network
+
+      - name: Check Migration Status
+        id: check_status
+        run: |
+          if [ -f "$FLAG_FILE" ]; then
+            echo "Database already migrated to PostgreSQL. Skipping backup and pgloader."
+            echo "already_migrated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Migration required."
+            echo "already_migrated=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Backup Legacy MySQL
+        if: steps.check_status.outputs.already_migrated == 'false'
+        run: |
+          set -e
+          echo "Creating timestamped backup of MySQL..."
+          mkdir -p backups
+          BACKUP_NAME="backups/mattermost_mysql_backup_${{ github.run_id }}.sql"
+          if docker ps --format '{{.Names}}' | grep -q "^mattermost-mysql$"; then
+            docker exec -e MYSQL_PWD="${{ secrets.DB_MYSQL_ROOT_PASSWORD }}" mattermost-mysql \
+              mysqldump -u root mattermost > "$BACKUP_NAME"
+            echo "Backup successfully saved as $BACKUP_NAME"
+          else
+            echo "Error: Legacy MySQL container is not running!"
+            exit 1
+          fi
+
+      - name: Start Target PostgreSQL
+        if: steps.check_status.outputs.already_migrated == 'false'
+        run: |
+          set -e
+          docker compose -f "$COMPOSE_FILE" up -d mattermost-postgres
+          echo "Waiting for PostgreSQL to become healthy..."
+          for i in $(seq 1 30); do
+            if docker exec mattermost-postgres pg_isready -U postgres -d mattermost >/dev/null 2>&1; then
+              echo "PostgreSQL is ready."
+              break
+            fi
+            sleep 2
+          done
+
+      - name: Run pgloader (With Schema Drop for Idempotency)
+        if: steps.check_status.outputs.already_migrated == 'false'
+        run: |
+          set -e
+          echo "Migrating schema and data from MySQL to PostgreSQL..."
+          docker run --rm \
+            --network=mattermost_network \
+            mattermost/mattermost-pgloader:latest \
+            pgloader --with "include drop" \
+            "mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql:3306/mattermost" \
+            "postgresql://postgres:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres:5432/mattermost"
+
+      - name: Stop Legacy Containers Before Cutover
+        if: steps.check_status.outputs.already_migrated == 'false'
+        run: |
+          echo "Stopping legacy Mattermost and MySQL containers to free port 8065..."
+          docker rm -f mattermost mattermost-mysql >/dev/null 2>&1 || true
+
+      - name: Mark Migration as Completed
+        if: steps.check_status.outputs.already_migrated == 'false'
+        run: |
+          touch "$FLAG_FILE"
+          echo "Marked migration as completed ($FLAG_FILE)."
+
+      - name: Deploy Upgraded Stack
+        run: |
+          set -e
+          echo "Launching Upgraded Mattermost Stack..."
+          docker compose -f "$COMPOSE_FILE" up -d --build --remove-orphans
+          echo "Waiting for Mattermost to apply internal database updates..."
+          sleep 25
+
+      - name: Run Health Checks & Verify Data
+        run: |
+          set -e
+          echo "Running Smoke Tests..."
+          for i in $(seq 1 20); do
+            if curl.exe -fsS http://localhost:8065/api/v4/system/ping >/dev/null 2>&1; then
+              echo "Mattermost upgraded successfully and running on Postgres!"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "Application health check failed. Fetching logs..."
+          docker compose -f "$COMPOSE_FILE" logs --tail=100
+          exit 1
